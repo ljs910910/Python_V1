@@ -1,4 +1,3 @@
-import logger
 from flask import Flask, request, jsonify, Response, send_file
 from flask_cors import CORS
 import google.generativeai as genai
