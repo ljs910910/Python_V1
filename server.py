@@ -29,11 +29,14 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY")
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
-ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY")
-CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-3-5-haiku-latest")
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN")
+GITHUB_MODEL = os.environ.get("GITHUB_MODEL", "openai/gpt-4.1")
+#ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY")
+#CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-3-5-haiku-latest")
 
-if not GOOGLE_API_KEY or not OPENAI_API_KEY or not ANTHROPIC_API_KEY:
-    raise RuntimeError("API_KEY(Google/OpenAI/ANTHROPIC)가 설정되지 않았습니다.")
+
+if not GOOGLE_API_KEY or not OPENAI_API_KEY or not GITHUB_TOKEN:
+    raise RuntimeError("API_KEY(Google/OpenAI/GITHUB)가 설정되지 않았습니다.")
 
 openai.api_key = OPENAI_API_KEY
 
@@ -46,7 +49,14 @@ OPENAI_MODEL = os.environ.get(
 
 openai_client = openai.OpenAI(
     api_key=OPENAI_API_KEY
-)
+) if OPENAI_API_KEY else None
+
+# GitHub Models (OpenAI 호환 API)
+github_client = openai.OpenAI(
+    base_url="https://models.github.ai/inference",
+    api_key=GITHUB_TOKEN
+) if GITHUB_TOKEN else None
+
 
 # [로그 설정]
 LOG_FILE = "chat_history.log"
@@ -508,7 +518,7 @@ def ai_health():
     return jsonify({
         "status": "ok",
         "service": "ROOTLABS AI",
-        "models": ["openai", "gemini", "claude"]
+        "models": ["openai", "gemini", "github"]
     })
 
 
@@ -537,7 +547,7 @@ def rootlabs_ai_chat():
         messages = data.get("messages")
 
         # 2. 모델 확인
-        if model_type not in ["openai", "gemini", "claude"]:
+        if model_type not in ["openai", "gemini", "github"]:
             return jsonify({
                 "error": "지원하지 않는 AI 모델입니다."
             }), 400
@@ -656,60 +666,33 @@ def rootlabs_ai_chat():
             answer = response.text
 
         # ===========================================
-        # 6. Claude API (Anthropic)
+        # 6. GitHub Models API
         # ===========================================
 
-        elif model_type == "claude":
+        elif model_type == "github":
 
-            if not ANTHROPIC_API_KEY:
+            if not github_client:
                 return jsonify({
-                    "error": "Claude API 키가 설정되지 않았습니다."
+                    "error": "GitHub 토큰이 설정되지 않았습니다."
                 }), 500
 
             logger.info(
-                f"🧠 Claude 요청 | IP: {user_ip} | Model: {CLAUDE_MODEL}"
+                f"🐙 GitHub Models 요청 | IP: {user_ip} | Model: {GITHUB_MODEL}"
             )
 
-            claude_messages = [
-                {
-                    "role": item["role"],
-                    "content": item["content"]
-                }
-                for item in validated_messages
-            ]
+            github_messages = [
+                                  {
+                                      "role": "system",
+                                      "content": ROOTLABS_AI_SYSTEM
+                                  }
+                              ] + validated_messages
 
-            claude_resp = requests.post(
-                "https://api.anthropic.com/v1/messages",
-                headers={
-                    "x-api-key": ANTHROPIC_API_KEY,
-                    "anthropic-version": "2023-06-01",
-                    "content-type": "application/json"
-                },
-                json={
-                    "model": CLAUDE_MODEL,
-                    "max_tokens": 2048,
-                    "system": ROOTLABS_AI_SYSTEM.strip(),
-                    "messages": claude_messages
-                },
-                timeout=60
+            response = github_client.chat.completions.create(
+                model=GITHUB_MODEL,
+                messages=github_messages
             )
 
-            claude_data = claude_resp.json()
-
-            if claude_resp.status_code != 200:
-                err_msg = (
-                    claude_data.get("error", {}).get("message")
-                    if isinstance(claude_data, dict)
-                    else "Claude API 호출 실패"
-                )
-                raise RuntimeError(f"Claude API 오류 ({claude_resp.status_code}): {err_msg}")
-
-            content_blocks = claude_data.get("content", [])
-            answer = "".join(
-                block.get("text", "")
-                for block in content_blocks
-                if isinstance(block, dict) and block.get("type") == "text"
-            )
+            answer = response.choices[0].message.content
 
         # ===========================================
         # 6. 응답 반환
