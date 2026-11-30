@@ -29,9 +29,11 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY")
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
+ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY")
+CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-3-5-haiku-latest")
 
-if not GOOGLE_API_KEY or not OPENAI_API_KEY:
-    raise RuntimeError("API_KEY(Google/OpenAI)가 설정되지 않았습니다.")
+if not GOOGLE_API_KEY or not OPENAI_API_KEY or not ANTHROPIC_API_KEY:
+    raise RuntimeError("API_KEY(Google/OpenAI/ANTHROPIC)가 설정되지 않았습니다.")
 
 openai.api_key = OPENAI_API_KEY
 
@@ -506,7 +508,7 @@ def ai_health():
     return jsonify({
         "status": "ok",
         "service": "ROOTLABS AI",
-        "models": ["openai", "gemini"]
+        "models": ["openai", "gemini", "claude"]
     })
 
 
@@ -535,7 +537,7 @@ def rootlabs_ai_chat():
         messages = data.get("messages")
 
         # 2. 모델 확인
-        if model_type not in ["openai", "gemini"]:
+        if model_type not in ["openai", "gemini", "claude"]:
             return jsonify({
                 "error": "지원하지 않는 AI 모델입니다."
             }), 400
@@ -575,7 +577,7 @@ def rootlabs_ai_chat():
 
             content = content.strip()
 
-            if not content or len(content) > 40000:
+            if not content or len(content) > 4000:
                 return jsonify({
                     "error": "메시지 길이를 확인해 주세요."
                 }), 400
@@ -652,6 +654,62 @@ def rootlabs_ai_chat():
             )
 
             answer = response.text
+
+        # ===========================================
+        # 6. Claude API (Anthropic)
+        # ===========================================
+
+        elif model_type == "claude":
+
+            if not ANTHROPIC_API_KEY:
+                return jsonify({
+                    "error": "Claude API 키가 설정되지 않았습니다."
+                }), 500
+
+            logger.info(
+                f"🧠 Claude 요청 | IP: {user_ip} | Model: {CLAUDE_MODEL}"
+            )
+
+            claude_messages = [
+                {
+                    "role": item["role"],
+                    "content": item["content"]
+                }
+                for item in validated_messages
+            ]
+
+            claude_resp = requests.post(
+                "https://api.anthropic.com/v1/messages",
+                headers={
+                    "x-api-key": ANTHROPIC_API_KEY,
+                    "anthropic-version": "2023-06-01",
+                    "content-type": "application/json"
+                },
+                json={
+                    "model": CLAUDE_MODEL,
+                    "max_tokens": 2048,
+                    "system": ROOTLABS_AI_SYSTEM.strip(),
+                    "messages": claude_messages
+                },
+                timeout=60
+            )
+
+            claude_data = claude_resp.json()
+
+            if claude_resp.status_code != 200:
+                err_msg = (
+                    claude_data.get("error", {}).get("message")
+                    if isinstance(claude_data, dict)
+                    else "Claude API 호출 실패"
+                )
+                raise RuntimeError(f"Claude API 오류 ({claude_resp.status_code}): {err_msg}")
+
+            content_blocks = claude_data.get("content", [])
+            answer = "".join(
+                block.get("text", "")
+                for block in content_blocks
+                if isinstance(block, dict) and block.get("type") == "text"
+            )
 
         # ===========================================
         # 6. 응답 반환
