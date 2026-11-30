@@ -126,7 +126,8 @@ CORS(app, resources={r"/*": {"origins": "*"}})
 
 # 챗봇 모델 지정
 #VALID_MODEL = "gemini-2.5-flash"
-VALID_MODEL = "gemini-3.8-flash"
+#VALID_MODEL = "gemini-3.8-flash"
+VALID_MODEL = "gemini-3.5-flash-lite"
 
 app.config['UPLOAD_FOLDER'] = 'uploads'
 os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
