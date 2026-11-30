@@ -29,14 +29,14 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY")
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
-GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN")
-GITHUB_MODEL = os.environ.get("GITHUB_MODEL", "openai/gpt-4.1")
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY")
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "llama-3.1-8b-instant")
 #ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY")
 #CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-3-5-haiku-latest")
 
 
-if not GOOGLE_API_KEY or not OPENAI_API_KEY or not GITHUB_TOKEN:
-    raise RuntimeError("API_KEY(Google/OpenAI/GITHUB)가 설정되지 않았습니다.")
+if not GOOGLE_API_KEY or not OPENAI_API_KEY or not GROQ_API_KEY:
+    raise RuntimeError("API_KEY(Google/OpenAI/GROQ)가 설정되지 않았습니다.")
 
 openai.api_key = OPENAI_API_KEY
 
@@ -51,11 +51,11 @@ openai_client = openai.OpenAI(
     api_key=OPENAI_API_KEY
 ) if OPENAI_API_KEY else None
 
-# GitHub Models (OpenAI 호환 API)
-github_client = openai.OpenAI(
-    base_url="https://models.github.ai/inference",
-    api_key=GITHUB_TOKEN
-) if GITHUB_TOKEN else None
+# Groq (OpenAI 호환 API)
+groq_client = openai.OpenAI(
+    base_url="https://api.groq.com/openai/v1",
+    api_key=GROQ_API_KEY
+) if GROQ_API_KEY else None
 
 
 # [로그 설정]
@@ -518,7 +518,7 @@ def ai_health():
     return jsonify({
         "status": "ok",
         "service": "ROOTLABS AI",
-        "models": ["openai", "gemini", "github"]
+        "models": ["openai", "gemini", "groq"]
     })
 
 
@@ -547,7 +547,7 @@ def rootlabs_ai_chat():
         messages = data.get("messages")
 
         # 2. 모델 확인
-        if model_type not in ["openai", "gemini", "github"]:
+        if model_type not in ["openai", "gemini", "groq"]:
             return jsonify({
                 "error": "지원하지 않는 AI 모델입니다."
             }), 400
@@ -666,57 +666,33 @@ def rootlabs_ai_chat():
             answer = response.text
 
         # ===========================================
-        # 6. GitHub Models API
+        # 6. Groq API
         # ===========================================
 
-        elif model_type == "github":
+        elif model_type == "groq":
 
-            if not GITHUB_TOKEN:
+            if not groq_client:
                 return jsonify({
-                    "error": "GitHub 토큰이 설정되지 않았습니다."
+                    "error": "Groq API 키가 설정되지 않았습니다."
                 }), 500
 
             logger.info(
-                f"🐙 GitHub Models 요청 | IP: {user_ip} | Model: {GITHUB_MODEL}"
+                f"⚡ Groq 요청 | IP: {user_ip} | Model: {GROQ_MODEL}"
             )
 
-            github_messages = [
+            groq_messages = [
                 {
                     "role": "system",
                     "content": ROOTLABS_AI_SYSTEM
                 }
             ] + validated_messages
 
-            gh_resp = requests.post(
-                "https://models.github.ai/inference/chat/completions",
-                headers={
-                    "Accept": "application/vnd.github+json",
-                    "Authorization": f"Bearer {GITHUB_TOKEN}",
-                    "X-GitHub-Api-Version": "2026-03-10",
-                    "Content-Type": "application/json"
-                },
-                json={
-                    "model": GITHUB_MODEL,
-                    "messages": github_messages
-                },
-                timeout=60
+            response = groq_client.chat.completions.create(
+                model=GROQ_MODEL,
+                messages=groq_messages
             )
 
-            try:
-                gh_data = gh_resp.json()
-            except ValueError:
-                raise RuntimeError(
-                    f"GitHub Models 응답 파싱 실패 ({gh_resp.status_code}): {gh_resp.text[:200]}"
-                )
-
-            if gh_resp.status_code != 200:
-                err = gh_data.get("error") if isinstance(gh_data, dict) else None
-                err_msg = err.get("message") if isinstance(err, dict) else str(err or gh_data)
-                raise RuntimeError(
-                    f"GitHub Models 오류 ({gh_resp.status_code}): {err_msg}"
-                )
-
-            answer = gh_data["choices"][0]["message"]["content"]
+            answer = response.choices[0].message.content
 
         # ===========================================
         # 6. 응답 반환
