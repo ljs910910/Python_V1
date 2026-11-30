@@ -47,14 +47,6 @@ openai_client = openai.OpenAI(
     api_key=OPENAI_API_KEY
 )
 
-logger.info("✅ OpenAI ChatGPT API 클라이언트 초기화 완료")
-
-SENDER_EMAIL = os.environ.get("SENDER_EMAIL")
-SENDER_PW = os.environ.get("SENDER_PW")
-
-# Render 프로젝트 URL
-RENDER_EXTERNAL_URL = "https://python-v1-1.onrender.com"
-
 # [로그 설정]
 LOG_FILE = "chat_history.log"
 logging.basicConfig(
@@ -67,8 +59,12 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# [시작 로그 출력]
-logger.info("============== [서버 및 AI 엔진 가동 (범용 마스터 버전)] ==============")
+SENDER_EMAIL = os.environ.get("SENDER_EMAIL")
+SENDER_PW = os.environ.get("SENDER_PW")
+
+# Render 프로젝트 URL
+RENDER_EXTERNAL_URL = "https://python-v1-2.onrender.com"
+
 
 # ---------------------------
 # [2] AI 엔진 인증 (Gemini & Vertex AI)
