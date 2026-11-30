@@ -31,14 +31,12 @@ GOOGLE_API_KEY = os.environ.get("GOOGLE_API_KEY")
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY")
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "llama-3.1-8b-instant")
-MISTRAL_API_KEY = os.environ.get("MISTRAL_API_KEY")
-MISTRAL_MODEL = os.environ.get("MISTRAL_MODEL", "mistral-small-latest")
 #ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY")
 #CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-3-5-haiku-latest")
 
 
-if not GOOGLE_API_KEY or not OPENAI_API_KEY or not GROQ_API_KEY or not MISTRAL_API_KEY:
-    raise RuntimeError("API_KEY(Google/OpenAI/GROQ/MISTRAL)가 설정되지 않았습니다.")
+if not GOOGLE_API_KEY or not OPENAI_API_KEY or not GROQ_API_KEY:
+    raise RuntimeError("API_KEY(Google/OpenAI/GROQ)가 설정되지 않았습니다.")
 
 openai.api_key = OPENAI_API_KEY
 
@@ -520,7 +518,7 @@ def ai_health():
     return jsonify({
         "status": "ok",
         "service": "ROOTLABS AI",
-        "models": ["openai", "gemini", "groq", "mistral"]
+        "models": ["openai", "gemini", "groq"]
     })
 
 
@@ -549,7 +547,7 @@ def rootlabs_ai_chat():
         messages = data.get("messages")
 
         # 2. 모델 확인
-        if model_type not in ["openai", "gemini", "groq", "mistral"]:
+        if model_type not in ["openai", "gemini", "groq"]:
             return jsonify({
                 "error": "지원하지 않는 AI 모델입니다."
             }), 400
@@ -695,66 +693,6 @@ def rootlabs_ai_chat():
             )
 
             answer = response.choices[0].message.content
-
-        # ===========================================
-        # 7. Mistral API
-        # ===========================================
-
-        elif model_type == "mistral":
-
-            if not MISTRAL_API_KEY:
-                return jsonify({
-                    "error": "Mistral API 키가 설정되지 않았습니다."
-                }), 500
-
-            logger.info(
-                f"🌬️ Mistral 요청 | IP: {user_ip} | Model: {MISTRAL_MODEL}"
-            )
-
-            mistral_messages = [
-                {
-                    "role": "system",
-                    "content": ROOTLABS_AI_SYSTEM
-                }
-            ] + validated_messages
-
-            mistral_resp = requests.post(
-                "https://api.mistral.ai/v1/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {MISTRAL_API_KEY}",
-                    "Content-Type": "application/json"
-                },
-                json={
-                    "model": MISTRAL_MODEL,
-                    "messages": mistral_messages
-                },
-                timeout=60
-            )
-
-            try:
-                mistral_data = mistral_resp.json()
-            except ValueError:
-                raise RuntimeError(
-                    f"Mistral 응답 파싱 실패 ({mistral_resp.status_code}): {mistral_resp.text[:200]}"
-                )
-
-            if mistral_resp.status_code != 200:
-                raise RuntimeError(
-                    f"Mistral 오류 ({mistral_resp.status_code}): {str(mistral_data)[:300]}"
-                )
-
-            content = mistral_data["choices"][0]["message"]["content"]
-
-            # 일부 모델은 content를 조각 리스트로 반환하므로 문자열로 합침
-            if isinstance(content, list):
-                content = "".join(
-                    part.get("text", "")
-                    for part in content
-                    if isinstance(part, dict)
-                )
-
-            answer = content
-
 
         # ===========================================
         # 6. 응답 반환
