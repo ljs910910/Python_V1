@@ -575,7 +575,7 @@ def rootlabs_ai_chat():
 
             content = content.strip()
 
-            if not content or len(content) > 12000:
+            if not content or len(content) > 40000:
                 return jsonify({
                     "error": "메시지 길이를 확인해 주세요."
                 }), 400
