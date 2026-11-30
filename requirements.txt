@@ -5,7 +5,7 @@ requests
 pillow
 google-generativeai>=0.8.6
 # [필수 추가] Vertex AI (Imagen) 구동용
-google-cloud-aiplatform>=1.70.0,<2.0.0
+google-cloud-aiplatform==1.74.0
 # [필수 추가] 코드 내 import openai 구문 해결용
 openai
 # [권장] 배포 서버(Render) 구동용
