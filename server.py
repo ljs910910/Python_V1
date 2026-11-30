@@ -671,7 +671,7 @@ def rootlabs_ai_chat():
 
         elif model_type == "github":
 
-            if not github_client:
+            if not GITHUB_TOKEN:
                 return jsonify({
                     "error": "GitHub 토큰이 설정되지 않았습니다."
                 }), 500
@@ -681,18 +681,42 @@ def rootlabs_ai_chat():
             )
 
             github_messages = [
-                                  {
-                                      "role": "system",
-                                      "content": ROOTLABS_AI_SYSTEM
-                                  }
-                              ] + validated_messages
+                {
+                    "role": "system",
+                    "content": ROOTLABS_AI_SYSTEM
+                }
+            ] + validated_messages
 
-            response = github_client.chat.completions.create(
-                model=GITHUB_MODEL,
-                messages=github_messages
+            gh_resp = requests.post(
+                "https://models.github.ai/inference/chat/completions",
+                headers={
+                    "Accept": "application/vnd.github+json",
+                    "Authorization": f"Bearer {GITHUB_TOKEN}",
+                    "X-GitHub-Api-Version": "2026-03-10",
+                    "Content-Type": "application/json"
+                },
+                json={
+                    "model": GITHUB_MODEL,
+                    "messages": github_messages
+                },
+                timeout=60
             )
 
-            answer = response.choices[0].message.content
+            try:
+                gh_data = gh_resp.json()
+            except ValueError:
+                raise RuntimeError(
+                    f"GitHub Models 응답 파싱 실패 ({gh_resp.status_code}): {gh_resp.text[:200]}"
+                )
+
+            if gh_resp.status_code != 200:
+                err = gh_data.get("error") if isinstance(gh_data, dict) else None
+                err_msg = err.get("message") if isinstance(err, dict) else str(err or gh_data)
+                raise RuntimeError(
+                    f"GitHub Models 오류 ({gh_resp.status_code}): {err_msg}"
+                )
+
+            answer = gh_data["choices"][0]["message"]["content"]
 
         # ===========================================
         # 6. 응답 반환
