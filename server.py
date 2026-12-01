@@ -3,6 +3,13 @@ from flask_cors import CORS
 import google.generativeai as genai
 import vertexai
 from vertexai.preview.vision_models import ImageGenerationModel
+from werkzeug.security import generate_password_hash, check_password_hash
+from apscheduler.schedulers.background import BackgroundScheduler
+import pymysql
+import string
+import random
+from datetime import datetime, timedelta
+import holidays
 import os
 import threading
 import time
@@ -1134,7 +1141,789 @@ def send_mail():
 def home():
     return "ROOTLABS Unified AI Server is Online"
 
+# ---------------------------
+# [엔드포인트] 회원가입
+# ---------------------------
+DB_HOST = os.environ.get("DB_HOST")
+DB_USER = os.environ.get("DB_USER")
+DB_PASSWORD = os.environ.get("DB_PASSWORD")
+DB_NAME = os.environ.get("DB_NAME")
+DB_PORT = int(os.environ.get("DB_PORT", 23155))
 
+# [3] DB 연결 함수 정의 (라우트보다 위에 있어야 함!)
+def get_db_connection():
+    return pymysql.connect(
+        host=DB_HOST,
+        user=DB_USER,
+        password=DB_PASSWORD,
+        database=DB_NAME,
+        port=DB_PORT,
+        cursorclass=pymysql.cursors.DictCursor,
+        ssl={"ssl": {}}
+    )
+
+@app.route('/signup', methods=['POST'])
+def signup():
+    data = request.get_json()
+    name = data.get('name')
+    email = data.get('email')
+    password = data.get('password')
+
+    if not name or not email or not password:
+        return jsonify({"result": "fail", "message": "모든 필드를 입력해주세요."}), 400
+
+    connection = None
+    try:
+        connection = get_db_connection()
+        with connection.cursor() as cursor:
+            # 1. 이메일 중복 체크
+            check_sql = "SELECT id FROM users WHERE email = %s"
+            cursor.execute(check_sql, (email,))
+            if cursor.fetchone():
+                return jsonify({"result": "fail", "message": "이미 가입된 이메일입니다."}), 409
+
+            # 2. 비밀번호 암호화 (단방향 해시)
+            hashed_password = generate_password_hash(password)
+
+            # 3. DB에 회원 정보 INSERT
+            insert_sql = "INSERT INTO users (email, password_hash, name) VALUES (%s, %s, %s)"
+            cursor.execute(insert_sql, (email, hashed_password, name))
+
+        # 4. DB 변경사항 커밋(저장)
+        connection.commit()
+        return jsonify({"result": "success", "message": "회원가입 성공"}), 201
+
+    except Exception as e:
+        logger.error(f"Signup DB Error: {str(e)}")
+        # 에러 발생 시 DB 롤백
+        if connection:
+            connection.rollback()
+        return jsonify({"result": "error", "message": "회원가입 처리 중 서버 오류가 발생했습니다."}), 500
+
+    finally:
+        if connection:
+            connection.close()
+
+# ---------------------------
+# Aiven DB Sleep 방지용 Ping Job
+# ---------------------------
+def db_ping_job():
+    """6시간마다 DB에 연결하여 SELECT 1을 실행하여 Sleep 상태를 방지합니다."""
+    connection = None
+    try:
+        logger.info("⏰ [DB Ping Job] Aiven DB Sleep 방지 핑 시작...")
+        connection = get_db_connection()
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT 1")
+            result = cursor.fetchone()
+            logger.info(f"✅ [DB Ping Job] Ping 성공! Result: {result}")
+    except Exception as e:
+        logger.error(f"❌ [DB Ping Job] Ping 실패: {str(e)}")
+    finally:
+        if connection:
+            connection.close()
+
+# ---------------------------
+# 스케줄러 초기화 및 시작
+# ---------------------------
+# Flask 앱 시작 시 스케줄러를 백그라운드로 실행하도록 설정합니다.
+scheduler = BackgroundScheduler(daemon=True)
+# 6시간(360분) 간격으로 db_ping_job 실행
+scheduler.add_job(db_ping_job, 'interval', hours=6, id='aiven_db_keep_alive')
+scheduler.start()
+logger.info("⏱️ 백그라운드 스케줄러(APScheduler) 가동 완료: 6시간 주기로 DB Ping 실행")
+
+# ---------------------------
+# [엔드포인트] 로그인
+# ---------------------------
+@app.route('/login', methods=['POST'])
+def login():
+    data = request.get_json()
+    email = data.get('email')
+    password = data.get('password')
+
+    if not email or not password:
+        return jsonify({"result": "fail", "message": "이메일과 비밀번호를 입력해주세요."}), 400
+
+    connection = None
+    try:
+        # 1. DB 연결
+        connection = get_db_connection()
+        with connection.cursor() as cursor:
+            # ⭐ 수정: 이메일로 사용자 정보 조회 시 'role' 컬럼 추가
+            sql = "SELECT id, email, password_hash, name, role FROM users WHERE email = %s"
+            cursor.execute(sql, (email,))
+            user = cursor.fetchone()
+
+        # 3. 사용자 검증 (이메일 존재 확인 및 비밀번호 해시 일치 여부 확인)
+        if user and check_password_hash(user['password_hash'], password):
+            # 로그인 성공 시
+            return jsonify({
+                "result": "success",
+                "message": "로그인 성공",
+                "name": user['name'],
+                "role": user['role'], # ⭐ 수정: DB에서 가져온 role 값을 프론트엔드 응답에 포함
+                "token": "sample_jwt_token_here"
+            }), 200
+        else:
+            # 로그인 실패 시
+            return jsonify({"result": "fail", "message": "이메일 또는 비밀번호가 일치하지 않습니다."}), 401
+
+    except Exception as e:
+        logger.error(f"DB Error: {str(e)}")
+        return jsonify({"result": "error", "message": "서버 통신 오류가 발생했습니다."}), 500
+
+    finally:
+        # DB 연결 종료 (필수)
+        if connection:
+            connection.close()
+
+# ---------------------------
+# [엔드포인트] 비밀번호 찾기 (임시 비밀번호 발급)
+# ---------------------------
+@app.route('/find-password', methods=['POST'])
+def find_password():
+    data = request.get_json()
+    email = data.get('email')
+
+    if not email:
+        return jsonify({"result": "fail", "message": "이메일을 입력해주세요."}), 400
+
+    connection = None
+    try:
+        connection = get_db_connection()
+        with connection.cursor() as cursor:
+            # 1. 가입된 이메일인지 확인
+            sql = "SELECT id, name FROM users WHERE email = %s"
+            cursor.execute(sql, (email,))
+            user = cursor.fetchone()
+
+            if not user:
+                return jsonify({"result": "fail", "message": "등록되지 않은 이메일입니다."}), 404
+
+            # 2. 임시 비밀번호 생성 (8자리 영문+숫자)
+            chars = string.ascii_letters + string.digits
+            temp_password = ''.join(random.choice(chars) for i in range(8))
+            hashed_temp_password = generate_password_hash(temp_password)
+
+            # 3. DB에 임시 비밀번호 업데이트
+            update_sql = "UPDATE users SET password_hash = %s WHERE email = %s"
+            cursor.execute(update_sql, (hashed_temp_password, email))
+            connection.commit()
+
+            # 4. 임시 비밀번호를 이메일로 발송 (Postmark API 활용)
+            # 기존에 /send-mail 라우트에서 사용하시는 POSTMARK_API_KEY와 발송 로직을 그대로 사용합니다.
+            POSTMARK_API_KEY = os.environ.get("POSTMARK_API_KEY")
+            SENDER_EMAIL = os.environ.get("SENDER_EMAIL", "jslee@rootlabs.co.kr") # 인증된 발신자
+
+            resp = requests.post(
+                "https://api.postmarkapp.com/email",
+                headers={
+                    "Accept": "application/json",
+                    "Content-Type": "application/json",
+                    "X-Postmark-Server-Token": POSTMARK_API_KEY
+                },
+                json={
+                    "From": SENDER_EMAIL,
+                    "To": email,
+                    "Subject": "[루트랩스] 임시 비밀번호 발급 안내",
+                    "TextBody": f"""
+안녕하세요, {user['name']}님.
+요청하신 루트랩스 계정의 임시 비밀번호가 발급되었습니다.
+
+임시 비밀번호: {temp_password}
+
+로그인 후 반드시 비밀번호를 변경해 주시기 바랍니다.
+감사합니다.
+"""
+                }
+            )
+
+            # 메일 발송이 실패하더라도 일단 DB는 업데이트 되었으므로 에러처리는 필요에 따라 보강합니다.
+            if resp.status_code != 200:
+                logger.warning(f"메일 발송 실패: {resp.text}")
+
+        return jsonify({"result": "success", "message": "임시 비밀번호 발송 완료"}), 200
+
+    except Exception as e:
+        logger.error(f"Find Password Error: {str(e)}")
+        if connection:
+            connection.rollback()
+        return jsonify({"result": "error", "message": "서버 통신 오류가 발생했습니다."}), 500
+
+    finally:
+        if connection:
+            connection.close()
+
+
+# ---------------------------
+# [엔드포인트] 비밀번호 변경
+# ---------------------------
+@app.route('/change-password', methods=['POST'])
+def change_password():
+    data = request.get_json()
+    email = data.get('email')
+    current_password = data.get('current_password')
+    new_password = data.get('new_password')
+
+    if not email or not current_password or not new_password:
+        return jsonify({"result": "fail", "message": "모든 항목을 입력해주세요."}), 400
+
+    connection = None
+    try:
+        connection = get_db_connection()
+        with connection.cursor() as cursor:
+            # 1. DB에서 사용자 정보 가져오기
+            sql = "SELECT id, password_hash FROM users WHERE email = %s"
+            cursor.execute(sql, (email,))
+            user = cursor.fetchone()
+
+            if not user:
+                return jsonify({"result": "fail", "message": "가입되지 않은 이메일입니다."}), 404
+
+            # 2. 현재 비밀번호 일치 여부 검증
+            if not check_password_hash(user['password_hash'], current_password):
+                return jsonify({"result": "fail", "message": "현재 비밀번호가 일치하지 않습니다."}), 401
+
+            # 3. 새 비밀번호 암호화 및 DB 업데이트
+            hashed_new_password = generate_password_hash(new_password)
+
+            update_sql = "UPDATE users SET password_hash = %s WHERE email = %s"
+            cursor.execute(update_sql, (hashed_new_password, email))
+            connection.commit()
+
+        return jsonify({"result": "success", "message": "비밀번호가 성공적으로 변경되었습니다."}), 200
+
+    except Exception as e:
+        logger.error(f"Change Password Error: {str(e)}")
+        if connection:
+            connection.rollback()
+        return jsonify({"result": "error", "message": "서버 통신 오류가 발생했습니다."}), 500
+
+    finally:
+        if connection:
+            connection.close()
+
+# ---------------------------
+# [엔드포인트] (공통) 내 연차 정보 조회
+# ---------------------------
+@app.route('/api/leave/my-info', methods=['POST'])
+def get_my_leave_info():
+    """로그인한 사용자의 총 연차와 사용 연차를 반환합니다."""
+    # 현재 토큰 인증이 없으므로, 프론트에서 이메일을 보내도록 처리 (보안상 임시)
+    data = request.get_json()
+    email = data.get('email')
+
+    if not email:
+        return jsonify({"result": "fail", "message": "사용자 정보가 필요합니다."}), 400
+
+    connection = None
+    try:
+        connection = get_db_connection()
+        with connection.cursor() as cursor:
+            sql = "SELECT total_leave, used_leave FROM users WHERE email = %s"
+            cursor.execute(sql, (email,))
+            user = cursor.fetchone()
+
+            if not user:
+                return jsonify({"result": "fail", "message": "사용자를 찾을 수 없습니다."}), 404
+
+            return jsonify({
+                "result": "success",
+                "total_leave": user['total_leave'],
+                "used_leave": user['used_leave']
+            }), 200
+    except Exception as e:
+        logger.error(f"연차 조회 오류: {str(e)}")
+        return jsonify({"result": "error", "message": "서버 통신 오류"}), 500
+    finally:
+        if connection: connection.close()
+
+
+# ---------------------------
+# [엔드포인트] (직원) 휴가 신청 (메일 알림 추가됨)
+# ---------------------------
+@app.route('/api/leave/apply', methods=['POST'])
+def apply_leave():
+    data = request.get_json()
+    email = data.get('email')
+    leave_type = data.get('leave_type')
+    start_date = data.get('start_date')
+    end_date = data.get('end_date')
+    reason = data.get('reason')
+
+    if not all([email, leave_type, start_date, end_date, reason]):
+        return jsonify({"result": "fail", "message": "모든 항목을 입력해주세요."}), 400
+
+    # 연차 차감 일수 자동 계산
+    deduction = 0.0
+    if leave_type == '연차':
+        try:
+            s_date = datetime.strptime(start_date, '%Y-%m-%d')
+            e_date = datetime.strptime(end_date, '%Y-%m-%d')
+            deduction = float((e_date - s_date).days + 1)
+        except Exception as e:
+            logger.error(f"날짜 파싱 오류: {e}")
+            deduction = 1.0
+    elif leave_type in ['오전반차', '오후반차']:
+        deduction = 0.5
+
+    connection = None
+    try:
+        connection = get_db_connection()
+        with connection.cursor() as cursor:
+            # 1. 신청자 정보(ID, 이름) 조회
+            cursor.execute("SELECT id, name FROM users WHERE email = %s", (email,))
+            user = cursor.fetchone()
+            if not user: return jsonify({"result": "fail", "message": "사용자 없음"}), 404
+
+            # 2. 신청 내역 저장
+            insert_sql = """
+                INSERT INTO leave_requests (user_id, leave_type, start_date, end_date, deduction_days, reason, status)
+                VALUES (%s, %s, %s, %s, %s, %s, '대기')
+            """
+            cursor.execute(insert_sql, (user['id'], leave_type, start_date, end_date, deduction, reason))
+            connection.commit()
+
+            # 3. ⭐ 관리자에게 알림 메일 발송 (Postmark API 활용)
+            try:
+                POSTMARK_API_KEY = os.environ.get("POSTMARK_API_KEY")
+                ADMIN_EMAIL = "jslee@rootlabs.co.kr"
+
+                email_body = f"""
+신규 휴가 신청 내역이 접수되었습니다. 관리자 페이지에서 승인 여부를 확인해 주세요.
+
+[신청 내역 상세]
+- 신청자: {user['name']} ({email})
+- 휴가 종류: {leave_type}
+- 신청 기간: {start_date} ~ {end_date}
+- 신청 일수: {deduction}일
+- 사유: {reason}
+
+항상 협조해 주셔서 감사합니다.
+"""
+                requests.post(
+                    "https://api.postmarkapp.com/email",
+                    headers={
+                        "Accept": "application/json",
+                        "Content-Type": "application/json",
+                        "X-Postmark-Server-Token": POSTMARK_API_KEY
+                    },
+                    json={
+                        "From": SENDER_EMAIL,
+                        "To": ADMIN_EMAIL,
+                        "Subject": f"[루트랩스 근태관리] 휴가 신청 알림 ({user['name']})",
+                        "TextBody": email_body
+                    },
+                    timeout=5
+                )
+                logger.info(f"📧 관리자 알림 메일 발송 완료: {email}")
+            except Exception as mail_err:
+                logger.error(f"❌ 메일 발송 오류 (신청은 완료됨): {str(mail_err)}")
+
+        return jsonify({"result": "success", "message": "휴가 신청이 접수되었습니다."}), 201
+    except Exception as e:
+        logger.error(f"휴가 신청 오류: {str(e)}")
+        if connection: connection.rollback()
+        return jsonify({"result": "error", "message": "서버 오류"}), 500
+    finally:
+        if connection: connection.close()
+
+# ---------------------------
+# [엔드포인트] (관리자) 직원 연차 일수 부여
+# ---------------------------
+@app.route('/api/admin/grant-leave', methods=['POST'])
+def grant_leave():
+    """관리자가 특정 직원 이메일로 연차 일수를 부여(누적)하고 권한을 staff로 올립니다."""
+    data = request.get_json()
+    admin_email = data.get('admin_email')  # 호출자가 관리자인지 확인용
+    target_email = data.get('email')
+    days_to_add = float(data.get('days', 0))
+
+    if not admin_email or not target_email or days_to_add <= 0:
+        return jsonify({"result": "fail", "message": "정확한 정보를 입력하세요."}), 400
+
+    connection = None
+    try:
+        connection = get_db_connection()
+        with connection.cursor() as cursor:
+            # 1. 관리자 권한 확인
+            cursor.execute("SELECT role FROM users WHERE email = %s", (admin_email,))
+            admin = cursor.fetchone()
+            if not admin or admin['role'] != 'admin':
+                return jsonify({"result": "fail", "message": "관리자 권한이 없습니다."}), 403
+
+            # 2. 대상 직원 연차 업데이트 및 권한 부여
+            update_sql = """
+                UPDATE users 
+                SET total_leave = total_leave + %s, role = 'staff' 
+                WHERE email = %s
+            """
+            affected = cursor.execute(update_sql, (days_to_add, target_email))
+
+            if affected == 0:
+                return jsonify({"result": "fail", "message": "가입되지 않은 이메일입니다."}), 404
+
+            connection.commit()
+
+        return jsonify({"result": "success", "message": f"{target_email}에 {days_to_add}일 부여 완료."}), 200
+    except Exception as e:
+        logger.error(f"연차 부여 오류: {str(e)}")
+        if connection: connection.rollback()
+        return jsonify({"result": "error", "message": "서버 오류"}), 500
+    finally:
+        if connection: connection.close()
+
+
+# ---------------------------
+# [엔드포인트] (관리자) 승인 대기열 조회
+# ---------------------------
+@app.route('/api/admin/leave-queue', methods=['POST'])
+def get_leave_queue():
+    """관리자 화면에 보여줄 대기 상태의 휴가 신청 목록을 반환합니다."""
+    data = request.get_json()
+    admin_email = data.get('admin_email')
+
+    connection = None
+    try:
+        connection = get_db_connection()
+        with connection.cursor() as cursor:
+            # 관리자 확인
+            cursor.execute("SELECT role FROM users WHERE email = %s", (admin_email,))
+            admin = cursor.fetchone()
+            if not admin or admin['role'] != 'admin':
+                return jsonify({"result": "fail", "message": "권한 없음"}), 403
+
+            # JOIN을 통해 유저 이름/이메일과 함께 대기열 조회
+            sql = """
+                SELECT r.id, u.name as user_name, u.email as user_email, 
+                       r.leave_type, r.start_date, r.end_date, r.reason
+                FROM leave_requests r
+                JOIN users u ON r.user_id = u.id
+                WHERE r.status = '대기'
+                ORDER BY r.created_at ASC
+            """
+            cursor.execute(sql)
+            queue = cursor.fetchall()
+
+            # 날짜 형식을 문자열로 변환 (JSON 직렬화 에러 방지)
+            for q in queue:
+                q['start_date'] = q['start_date'].strftime('%Y-%m-%d')
+                q['end_date'] = q['end_date'].strftime('%Y-%m-%d')
+
+        return jsonify({"result": "success", "queue": queue}), 200
+    except Exception as e:
+        logger.error(f"대기열 조회 오류: {str(e)}")
+        return jsonify({"result": "error", "message": "서버 오류"}), 500
+    finally:
+        if connection: connection.close()
+
+
+# ---------------------------
+# [엔드포인트] (관리자) 휴가 승인/반려 처리
+# ---------------------------
+@app.route('/api/admin/process-leave', methods=['POST'])
+def process_leave():
+    data = request.get_json()
+    admin_email = data.get('admin_email')
+    request_id = data.get('request_id')
+    status = data.get('status')
+    reject_reason = data.get('reject_reason', '')  # ⭐ 반려 사유 받기 추가
+
+    if status not in ['승인', '반려']:
+        return jsonify({"result": "fail", "message": "잘못된 상태 값"}), 400
+
+    connection = None
+    try:
+        connection = get_db_connection()
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT role FROM users WHERE email = %s", (admin_email,))
+            admin = cursor.fetchone()
+            if not admin or admin['role'] != 'admin':
+                return jsonify({"result": "fail", "message": "권한 없음"}), 403
+
+            cursor.execute("SELECT user_id, deduction_days, status FROM leave_requests WHERE id = %s", (request_id,))
+            req = cursor.fetchone()
+
+            if not req or req['status'] != '대기':
+                return jsonify({"result": "fail", "message": "유효하지 않거나 이미 처리된 요청입니다."}), 400
+
+            # ⭐ 승인/반려에 따른 로직 분리
+            if status == '반려':
+                cursor.execute("UPDATE leave_requests SET status = %s, reject_reason = %s WHERE id = %s",
+                               (status, reject_reason, request_id))
+            elif status == '승인':
+                cursor.execute("UPDATE leave_requests SET status = %s WHERE id = %s", (status, request_id))
+                if req['deduction_days'] > 0:
+                    cursor.execute("UPDATE users SET used_leave = used_leave + %s WHERE id = %s",
+                                   (req['deduction_days'], req['user_id']))
+
+            connection.commit()
+
+        return jsonify({"result": "success", "message": f"{status} 처리 완료"}), 200
+    except Exception as e:
+        logger.error(f"휴가 처리 오류: {str(e)}")
+        if connection: connection.rollback()
+        return jsonify({"result": "error", "message": "서버 오류"}), 500
+    finally:
+        if connection: connection.close()
+
+# ---------------------------
+# [엔드포인트] (관리자) 연차 부여를 위한 직원 목록 조회
+# ---------------------------
+@app.route('/api/admin/staff-list', methods=['GET'])
+def get_staff_list():
+    """@rootlabs.co.kr 도메인을 가진 직원/일반 사용자 목록을 반환합니다."""
+    connection = None
+    try:
+        connection = get_db_connection()
+        with connection.cursor() as cursor:
+            # 관리자를 제외하고, 루트랩스 메일을 쓰는 user나 staff만 불러옵니다.
+            sql = """
+                SELECT email, name, role 
+                FROM users 
+                WHERE role != 'admin' AND email LIKE '%@rootlabs.co.kr'
+            """
+            cursor.execute(sql)
+            staff_list = cursor.fetchall()
+
+        return jsonify({"result": "success", "staff_list": staff_list}), 200
+    except Exception as e:
+        logger.error(f"직원 목록 조회 오류: {str(e)}")
+        return jsonify({"result": "error", "message": "서버 오류"}), 500
+    finally:
+        if connection: connection.close()
+
+# ---------------------------
+# [엔드포인트] (관리자) 직원별 연차 현황 조회
+# ---------------------------
+@app.route('/api/admin/staff-balances', methods=['POST'])
+def get_staff_balances():
+    data = request.get_json()
+    admin_email = data.get('admin_email')
+
+    connection = None
+    try:
+        connection = get_db_connection()
+        with connection.cursor() as cursor:
+            # 관리자 확인
+            cursor.execute("SELECT role FROM users WHERE email = %s", (admin_email,))
+            admin = cursor.fetchone()
+            if not admin or admin['role'] != 'admin':
+                return jsonify({"result": "fail", "message": "권한 없음"}), 403
+
+            # 직원들 현황 조회
+            sql = """
+                SELECT name, email, total_leave, used_leave, (total_leave - used_leave) as remain_leave
+                FROM users 
+                WHERE role = 'staff' AND email LIKE '%@rootlabs.co.kr'
+                ORDER BY name ASC
+            """
+            cursor.execute(sql)
+            balances = cursor.fetchall()
+
+        return jsonify({"result": "success", "balances": balances}), 200
+    except Exception as e:
+        logger.error(f"직원 현황 조회 오류: {str(e)}")
+        return jsonify({"result": "error", "message": "서버 오류"}), 500
+    finally:
+        if connection: connection.close()
+
+# ---------------------------
+# [엔드포인트] (공통) 승인된 캘린더 일정 조회
+# ---------------------------
+@app.route('/api/leave/calendar', methods=['GET'])
+def get_leave_calendar():
+    connection = None
+    try:
+        connection = get_db_connection()
+        with connection.cursor() as cursor:
+            # 1. 직원들의 휴가 승인 내역
+            cursor.execute(
+                "SELECT r.id as request_id, u.name, r.leave_type, r.start_date, r.end_date FROM leave_requests r JOIN users u ON r.user_id = u.id WHERE r.status = '승인'")
+            events = cursor.fetchall()
+
+            calendar_events = []
+
+            # 휴가 이벤트를 캘린더 리스트에 추가
+            for ev in events:
+                calendar_events.append({
+                    "id": str(ev['request_id']),
+                    "title": f"{ev['name']} ({ev['leave_type']})",
+                    "start": ev['start_date'].strftime('%Y-%m-%d'),
+                    "end": (ev['end_date'] + timedelta(days=1)).strftime('%Y-%m-%d'),
+                    "color": "#198754" if ev['leave_type'] == '연차' else "#fd7e14" if '반차' in ev[
+                        'leave_type'] else "#6c757d",
+                    "allDay": True
+                })
+
+            # 2. [추가됨] 대한민국의 공휴일 데이터 생성 및 합치기
+            # 사용자 편의를 위해 작년, 올해, 내년(총 3년치) 공휴일을 가져옵니다.
+            current_year = datetime.now().year
+            kr_holidays = holidays.KR(years=[current_year - 1, current_year, current_year + 1])
+
+            for date, name in kr_holidays.items():
+                calendar_events.append({
+                    "id": f"holiday_{date}",
+                    "title": name,
+                    "start": date.strftime('%Y-%m-%d'),
+                    "color": "#dc3545",  # 진한 빨간색 지정
+                    "allDay": True,
+                    "className": "holiday-event"  # 프론트엔드 CSS 추가 제어용
+                    # 만약 작은 바(bar) 형태가 아니라, 달력 칸 배경 전체를 빨갛게 칠하고 싶으시면
+                    # 위 속성에 "display": "background" 를 추가하시면 됩니다.
+                })
+
+        return jsonify({"result": "success", "events": calendar_events}), 200
+    except Exception as e:
+        logger.error(f"캘린더 조회 오류: {str(e)}")
+        return jsonify({"result": "error", "message": "서버 오류"}), 500
+    finally:
+        if connection: connection.close()
+
+# ---------------------------
+# [엔드포인트] (관리자) 승인된 휴가 취소 및 연차 복구
+# ---------------------------
+@app.route('/api/admin/cancel-leave', methods=['POST'])
+def cancel_leave():
+    data = request.get_json()
+    admin_email = data.get('admin_email')
+    request_id = data.get('request_id')
+
+    connection = None
+    try:
+        connection = get_db_connection()
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT role FROM users WHERE email = %s", (admin_email,))
+            admin = cursor.fetchone()
+            if not admin or admin['role'] != 'admin':
+                return jsonify({"result": "fail", "message": "권한 없음"}), 403
+
+            # 승인된 내역인지 확인
+            cursor.execute("SELECT user_id, deduction_days, status FROM leave_requests WHERE id = %s", (request_id,))
+            req = cursor.fetchone()
+
+            if not req or req['status'] != '승인':
+                return jsonify({"result": "fail", "message": "취소할 수 없는 상태입니다."}), 400
+
+            # 상태를 '취소'로 변경
+            cursor.execute("UPDATE leave_requests SET status = '취소' WHERE id = %s", (request_id,))
+
+            # 연차 일수 복구 (환불)
+            if req['deduction_days'] > 0:
+                cursor.execute("UPDATE users SET used_leave = used_leave - %s WHERE id = %s",
+                               (req['deduction_days'], req['user_id']))
+
+            connection.commit()
+
+        return jsonify({"result": "success", "message": "휴가가 취소되고 연차가 복구되었습니다."}), 200
+    except Exception as e:
+        logger.error(f"휴가 취소 오류: {str(e)}")
+        if connection: connection.rollback()
+        return jsonify({"result": "error", "message": "서버 오류"}), 500
+    finally:
+        if connection: connection.close()
+
+# ---------------------------
+# [엔드포인트] (직원) 내 휴가 신청 내역 조회 (반려 사유 확인용)
+# ---------------------------
+@app.route('/api/leave/my-history', methods=['POST'])
+def get_my_leave_history():
+    email = request.json.get('email')
+    connection = None
+    try:
+        connection = get_db_connection()
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT id FROM users WHERE email = %s", (email,))
+            user = cursor.fetchone()
+            if not user: return jsonify({"result": "fail"}), 404
+
+            sql = """
+                SELECT id, leave_type, start_date, end_date, deduction_days, status, reject_reason, created_at 
+                FROM leave_requests 
+                WHERE user_id = %s 
+                ORDER BY created_at DESC
+            """
+            cursor.execute(sql, (user['id'],))
+            history = cursor.fetchall()
+
+            for h in history:
+                h['start_date'] = h['start_date'].strftime('%Y-%m-%d')
+                h['end_date'] = h['end_date'].strftime('%Y-%m-%d')
+                h['created_at'] = h['created_at'].strftime('%Y-%m-%d %H:%M')
+
+        return jsonify({"result": "success", "history": history}), 200
+    except Exception as e:
+        logger.error(f"내역 조회 오류: {str(e)}")
+        return jsonify({"result": "error"}), 500
+    finally:
+        if connection: connection.close()
+
+
+# =======================================================
+# 사용자 일일 사용 횟수 제한 체크 (타입 방어 로직 추가)
+# =======================================================
+def check_usage_limit(email):
+    """사용자 일일 10회 제한 체크 및 자정 초기화"""
+    if not email:
+        return False, "로그인이 필요합니다. (사용자 식별 불가)", 401
+
+    connection = None
+    try:
+        connection = get_db_connection()
+        with connection.cursor() as cursor:
+            # 1. 사용자 정보 조회
+            cursor.execute("SELECT id, role, usage_count, last_use_date FROM users WHERE email = %s", (email,))
+            user = cursor.fetchone()
+
+            if not user:
+                return False, "등록되지 않은 사용자입니다.", 404
+
+            # 2. admin은 무제한 허용
+            if user['role'] == 'admin':
+                return True, "admin", 200
+
+            # 3. Lazy Reset: 날짜를 무조건 문자열(YYYY-MM-DD)로 통일하여 비교 (매번 리셋되는 버그 방지)
+            from datetime import datetime
+            today_str = str(datetime.now().date())
+            last_date_str = str(user['last_use_date']) if user['last_use_date'] else ""
+            usage_count = user['usage_count'] or 0
+
+            if last_date_str != today_str:
+                usage_count = 0
+                cursor.execute("UPDATE users SET usage_count = 0, last_use_date = %s WHERE id = %s",
+                               (today_str, user['id']))
+                connection.commit()
+
+            # 4. 사용 횟수 제한 (10회)
+            if usage_count >= 3:
+                return False, "일일 AI 기능 사용 한도(3회)를 모두 소진했습니다. 내일 다시 이용해주세요.", 403
+
+            return True, user['id'], 200
+    except Exception as e:
+        logger.error(f"Usage Limit Check Error: {e}")
+        return False, "사용량 검증 중 오류가 발생했습니다.", 500
+    finally:
+        if connection: connection.close()
+
+def increment_usage(user_id):
+    """이미지 생성 성공 시 사용 횟수 1 증가"""
+    # 자료형 검사(int) 대신 값 비교로 변경하여 id가 문자열로 넘어오는 경우 방어
+    if str(user_id) == "admin":
+        return
+
+    connection = None
+    try:
+        connection = get_db_connection()
+        with connection.cursor() as cursor:
+            # 기존 usage_count가 완전히 비어있을(NULL) 경우에도 에러가 나지 않도록 IFNULL 추가
+            cursor.execute("UPDATE users SET usage_count = IFNULL(usage_count, 0) + 1 WHERE id = %s", (user_id,))
+            connection.commit()
+    except Exception as e:
+        logger.error(f"Usage Increment Error: {e}")
+    finally:
+        if connection: connection.close()
+        
 if __name__ == "__main__":
     threading.Thread(target=keep_alive, daemon=True).start()
     port = int(os.environ.get("PORT", 10000))
